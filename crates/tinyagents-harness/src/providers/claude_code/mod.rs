@@ -40,6 +40,7 @@ mod input_builder;
 mod session_store;
 pub mod settings;
 mod stream_parser;
+mod warm;
 pub mod types;
 pub mod version_check;
 

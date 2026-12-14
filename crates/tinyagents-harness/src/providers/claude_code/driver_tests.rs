@@ -732,3 +732,52 @@ async fn shared_session_receives_a_pending_user_turn_once() {
     assert!(texts[1].contains("already delivered"), "{texts:?}");
     assert_eq!(logged.matches("---").count(), 3);
 }
+
+/// A durable conversation's next turn goes into the parked CLI (no new start-up); a changed launch (here the
+/// system prompt) starts a new one (tiny, 2026-12-14).
+#[cfg(unix)]
+#[tokio::test]
+async fn next_turn_reuses_the_parked_cli_only_for_the_same_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("pids.log");
+    let bin = dir.path().join("claude");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do echo $$ >> {log}; echo '{{\"type\":\"result\",\"subtype\":\"success\"}}'; done\n",
+            log = sh_quote(&log.display().to_string())
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let store = Arc::new(SessionStore::open(&dir.path().join("ws")));
+    super::warm::TEST_IDLE.with(|c| c.set(Some(60)));
+    for (i, prompt) in [None, None, Some("changed")].into_iter().enumerate() {
+        let messages = [ChatMessage::user(format!("turn {i}"))];
+        run_turn(TurnContext {
+            agent: None,
+            bin_path: bin.clone(),
+            workspace_dir: dir.path().join("ws"),
+            project_dir: dir.path().join("project"),
+            thread_id: "t-warm".into(),
+            persist_session: true,
+            model: "sonnet".into(),
+            append_system_prompt: prompt.map(str::to_string),
+            messages: &messages,
+            session_store: store.clone(),
+            stream: None,
+            anthropic_api_key: None,
+            mcp_provider: None,
+        })
+        .await
+        .expect("turn");
+    }
+    super::warm::clear();
+    super::warm::TEST_IDLE.with(|c| c.set(None));
+    let pids: Vec<String> = std::fs::read_to_string(&log).expect("log").lines().map(str::to_string).collect();
+    assert_eq!(pids.len(), 3, "{pids:?}");
+    assert_eq!(pids[0], pids[1], "the second turn should go into the parked CLI: {pids:?}");
+    assert_ne!(pids[1], pids[2], "a changed system prompt needs a new CLI: {pids:?}");
+}
+

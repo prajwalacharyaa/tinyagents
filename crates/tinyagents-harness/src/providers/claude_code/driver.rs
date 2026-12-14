@@ -147,6 +147,7 @@ use super::event_mapper::EventMapper;
 use super::input_builder::{build_stdin_with_delivered, pending_fingerprints};
 use super::session_store::{SessionStore, generate_uuid_v4, is_uuid_v4};
 use super::stream_parser::{ClaudeCodeEvent, StreamJsonParser};
+use super::warm;
 
 fn utf8_safe_prefix_at_byte_boundary(value: &str, max_bytes: usize) -> &str {
     if value.len() <= max_bytes {
@@ -450,9 +451,11 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
     // Point CC at OpenHuman's in-process HTTP MCP server (unjailed core), so
     // the memory bridge survives CC's `.openhuman` jail deny.
     let mut mcp_config_path: Option<PathBuf> = None;
+    let mut mcp_key: Option<(std::net::SocketAddr, String)> = None;
     if let Some(provider) = ctx.mcp_provider.as_ref() {
         match provider.endpoint().await {
             Ok(endpoint) => {
+                mcp_key = Some((endpoint.addr, endpoint.token.clone()));
                 match write_mcp_http_config(scratch.path(), endpoint.addr, &endpoint.token) {
                     Ok(p) => {
                         tracing::debug!(
@@ -586,6 +589,78 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
     #[cfg(not(target_os = "macos"))]
     let (program, final_args): (PathBuf, Vec<String>) = (ctx.bin_path.clone(), args.clone());
 
+    // A warm CLI (see `warm`) for this exact launch takes the message without starting up again.
+    let warm_idle = if ctx.persist_session { warm::idle_for() } else { None };
+    let key_for = |session_id: &str| {
+        warm::launch_key(
+            &ctx.bin_path,
+            &ctx.project_dir,
+            &ctx.thread_id,
+            session_id,
+            &ctx.model,
+            ctx.agent.as_deref(),
+            ctx.append_system_prompt.as_deref(),
+            permission_mode,
+            mcp_key.as_ref().map(|(addr, token)| (addr, token.as_str())),
+        )
+    };
+    let timeout = turn_timeout();
+    if warm_idle.is_some() && !is_new {
+        if let Some(mut w) = warm::take(key_for(&cc_session_id)) {
+            let mut mapper = EventMapper::new();
+            let sent = async {
+                w.stdin.write_all(&stdin_bytes).await?;
+                w.stdin.flush().await?;
+                Ok::<(), std::io::Error>(())
+            }
+            .await;
+            let got_any = match sent {
+                Err(e) => {
+                    tracing::warn!("[claude-code][warm] parked CLI didn't take the message ({e}); starting a new one");
+                    false
+                }
+                Ok(()) => match tokio::time::timeout(
+                    timeout,
+                    stream_turn(&mut w.stdout, &mut mapper, ctx.stream, true),
+                )
+                .await
+                {
+                    Err(_elapsed) => {
+                        tracing::error!("[claude-code][driver] turn timeout ({timeout:?}) exceeded; killing child");
+                        let _ = w.child.kill().await;
+                        anyhow::bail!("[claude-code][driver] turn timed out after {:?}", timeout);
+                    }
+                    Ok(read) => read?,
+                },
+            };
+            if mapper.finished {
+                tracing::info!("[claude-code][warm] turn served by the parked CLI (no start-up)");
+                if let Some(err) = mapper.error.clone() {
+                    drop(w); // a CLI that reported an error is not kept
+                    anyhow::bail!(
+                        "[claude-code][driver] {}",
+                        sanitize_cli_message(&err, ctx.anthropic_api_key.as_deref())
+                    );
+                }
+                let accepted = mapper.session_id.clone().unwrap_or_else(|| cc_session_id.clone());
+                w.key = key_for(&accepted);
+                warm::park(w, warm_idle.expect("checked above"));
+                return Ok(finish_turn(&ctx, &cc_session_id, is_new, &pending, claim, mapper));
+            }
+            if got_any {
+                let stderr_text = w.stderr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                drop(w);
+                anyhow::bail!(
+                    "{}",
+                    nonzero_exit_message(None, mapper.error.as_deref(), &stderr_text, ctx.anthropic_api_key.as_deref())
+                );
+            }
+            // The parked CLI had ended before this turn wrote anything: nothing was delivered, start a new one.
+            tracing::warn!("[claude-code][warm] parked CLI had ended; starting a new one");
+            drop(w);
+        }
+    }
+
     let mut cmd = Command::new(&program);
     cmd.args(&final_args)
         .current_dir(&ctx.project_dir)
@@ -603,16 +678,29 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("failed to spawn `claude`: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("claude child stdin missing"))?;
+    stdin
+        .write_all(&stdin_bytes)
+        .await
+        .map_err(|e| anyhow::anyhow!("write stdin: {e}"))?;
+    // A durable conversation keeps stdin open so the CLI can be parked warm after its `result`; any other
+    // closes it, and the CLI exits after the turn as before.
+    let mut open_stdin = if warm_idle.is_some() {
         stdin
-            .write_all(&stdin_bytes)
+            .flush()
             .await
             .map_err(|e| anyhow::anyhow!("write stdin: {e}"))?;
+        Some(stdin)
+    } else {
         stdin
             .shutdown()
             .await
             .map_err(|e| anyhow::anyhow!("close stdin: {e}"))?;
-    }
+        None
+    };
 
     let mut stdout = child
         .stdout
@@ -623,66 +711,42 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
         .take()
         .ok_or_else(|| anyhow::anyhow!("claude child stderr missing"))?;
 
-    let mut parser = StreamJsonParser::new();
     let mut mapper = EventMapper::new();
-    let mut buf = [0u8; 8192];
 
-    // Drain stderr in parallel into a buffer for diagnostics.
-    let stderr_task = tokio::spawn(async move {
-        let mut acc = String::new();
-        let mut tmp = [0u8; 4096];
-        while let Ok(n) = stderr.read(&mut tmp).await {
-            if n == 0 {
-                break;
+    // Drain stderr in parallel into a buffer for diagnostics (it outlives the turn when the CLI is parked).
+    let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
+    let stderr_task = {
+        let acc = stderr_buf.clone();
+        tokio::spawn(async move {
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                let mut acc = acc.lock().unwrap_or_else(|e| e.into_inner());
+                push_bounded(
+                    &mut acc,
+                    &String::from_utf8_lossy(&tmp[..n]),
+                    STDERR_DIAGNOSTIC_CAP,
+                );
             }
-            push_bounded(
-                &mut acc,
-                &String::from_utf8_lossy(&tmp[..n]),
-                STDERR_DIAGNOSTIC_CAP,
-            );
-        }
-        acc
-    });
+        })
+    };
 
     // Wrap the streaming + wait in a timeout so a stuck CLI doesn't
     // block this task forever (PLAN §8).
-    let timeout = turn_timeout();
+    let keep_open = open_stdin.is_some();
     let timed = tokio::time::timeout(timeout, async {
-        loop {
-            let n = stdout
-                .read(&mut buf)
-                .await
-                .map_err(|e| anyhow::anyhow!("read stdout: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            for ev in parser.feed_bytes(&buf[..n]) {
-                if let Some(msg) = parse_error_log_line(&ev) {
-                    tracing::warn!("{msg}");
-                }
-                for delta in mapper.handle(ev) {
-                    if let Some(tx) = ctx.stream {
-                        let _ = tx.send(delta).await;
-                    }
-                }
-            }
+        stream_turn(&mut stdout, &mut mapper, ctx.stream, keep_open).await?;
+        if keep_open && mapper.finished {
+            return Ok::<_, anyhow::Error>(None);
         }
-        for ev in parser.end() {
-            if let Some(msg) = parse_error_log_line(&ev) {
-                tracing::warn!("{msg}");
-            }
-            for delta in mapper.handle(ev) {
-                if let Some(tx) = ctx.stream {
-                    let _ = tx.send(delta).await;
-                }
-            }
-        }
-
+        drop(open_stdin.take());
         let status = child
             .wait()
             .await
             .map_err(|e| anyhow::anyhow!("wait child: {e}"))?;
-        Ok::<_, anyhow::Error>(status)
+        Ok::<_, anyhow::Error>(Some(status))
     })
     .await;
 
@@ -699,32 +763,35 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
         }
     };
 
-    let stderr_text = stderr_task.await.unwrap_or_default();
-
-    if !status.success() {
-        let missing = is_missing_session_error(&stderr_text, &cc_session_id)
-            || mapper
-                .error
-                .as_deref()
-                .is_some_and(|e| is_missing_session_error(e, &cc_session_id));
-        if !is_new && missing && clear_missing_session(&ctx, &cc_session_id) {
-            return Box::pin(run_turn(ctx)).await;
+    if let Some(status) = status {
+        let _ = stderr_task.await;
+        let stderr_text = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !status.success() {
+            let missing = is_missing_session_error(&stderr_text, &cc_session_id)
+                || mapper
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| is_missing_session_error(e, &cc_session_id));
+            if !is_new && missing && clear_missing_session(&ctx, &cc_session_id) {
+                return Box::pin(run_turn(ctx)).await;
+            }
+            // The CLI reports most failures (bad auth, unknown model, invalid
+            // session) as a structured `result`/`error` event on stdout and often
+            // leaves stderr empty. Prefer that message; fall back to stderr only
+            // when stdout carried none.
+            anyhow::bail!(
+                "{}",
+                nonzero_exit_message(
+                    status.code(),
+                    mapper.error.as_deref(),
+                    &stderr_text,
+                    ctx.anthropic_api_key.as_deref(),
+                )
+            );
         }
-        // The CLI reports most failures (bad auth, unknown model, invalid
-        // session) as a structured `result`/`error` event on stdout and often
-        // leaves stderr empty. Prefer that message; fall back to stderr only
-        // when stdout carried none.
-        anyhow::bail!(
-            "{}",
-            nonzero_exit_message(
-                status.code(),
-                mapper.error.as_deref(),
-                &stderr_text,
-                ctx.anthropic_api_key.as_deref(),
-            )
-        );
     }
     if let Some(err) = mapper.error.clone() {
+        drop(child); // a CLI left running after an error result is ended, not parked
         if !is_new
             && is_missing_session_error(&err, &cc_session_id)
             && clear_missing_session(&ctx, &cc_session_id)
@@ -737,12 +804,83 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
         );
     }
 
+    if let (Some(idle), Some(stdin)) = (warm_idle, open_stdin) {
+        if status.is_none() {
+            let accepted = mapper.session_id.clone().unwrap_or_else(|| cc_session_id.clone());
+            warm::park(
+                warm::new(key_for(&accepted), child, stdin, stdout, stderr_buf, scratch),
+                idle,
+            );
+            tracing::debug!("[claude-code][warm] CLI parked for the next turn");
+        }
+    }
+    Ok(finish_turn(&ctx, &cc_session_id, is_new, &pending, claim, mapper))
+}
+
+/// Feed the CLI's stdout through the parser and mapper, forwarding deltas. Stops at end of stream, or, with
+/// `stop_at_result`, once the turn's `result` is handled (a CLI with open stdin then waits for the next
+/// message). Returns whether anything was read.
+async fn stream_turn(
+    stdout: &mut tokio::process::ChildStdout,
+    mapper: &mut EventMapper,
+    stream: Option<&mpsc::Sender<ProviderDelta>>,
+    stop_at_result: bool,
+) -> anyhow::Result<bool> {
+    let mut parser = StreamJsonParser::new();
+    let mut buf = [0u8; 8192];
+    let mut got_any = false;
+    loop {
+        let n = stdout
+            .read(&mut buf)
+            .await
+            .map_err(|e| anyhow::anyhow!("read stdout: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        got_any = true;
+        for ev in parser.feed_bytes(&buf[..n]) {
+            if let Some(msg) = parse_error_log_line(&ev) {
+                tracing::warn!("{msg}");
+            }
+            for delta in mapper.handle(ev) {
+                if let Some(tx) = stream {
+                    let _ = tx.send(delta).await;
+                }
+            }
+        }
+        if stop_at_result && mapper.finished {
+            return Ok(got_any);
+        }
+    }
+    for ev in parser.end() {
+        if let Some(msg) = parse_error_log_line(&ev) {
+            tracing::warn!("{msg}");
+        }
+        for delta in mapper.handle(ev) {
+            if let Some(tx) = stream {
+                let _ = tx.send(delta).await;
+            }
+        }
+    }
+    Ok(got_any)
+}
+
+/// A completed turn's bookkeeping: make a new session durable, record the delivered user turns, commit the
+/// claim, and build the response.
+fn finish_turn(
+    ctx: &TurnContext<'_>,
+    cc_session_id: &str,
+    is_new: bool,
+    pending: &[String],
+    claim: Option<super::session_store::DeliveryClaim>,
+    mapper: EventMapper,
+) -> ChatResponse {
     // Do not make a session durable until Claude has accepted the launch and
     // completed the turn. A spawn, input, timeout, or CLI validation failure
     // must leave the thread eligible for a fresh `--session-id` retry rather
     // than poisoning it with a UUID Claude never created.
     if ctx.persist_session && is_new {
-        let accepted_id = mapper.session_id.as_deref().unwrap_or(&cc_session_id);
+        let accepted_id = mapper.session_id.as_deref().unwrap_or(cc_session_id);
         if let Err(error) = ctx.session_store.set(&ctx.thread_id, accepted_id) {
             tracing::warn!(
                 "[claude-code][driver] failed to persist accepted session uuid for thread {}: {}",
@@ -757,8 +895,8 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
     // not deliver them again (concurrent callers are covered by the claim above).
     // One-shot (non-durable) calls never resume, so they record nothing.
     if ctx.persist_session {
-        let accepted_id = mapper.session_id.as_deref().unwrap_or(&cc_session_id);
-        if let Err(error) = ctx.session_store.record_delivered(&ctx.thread_id, &pending) {
+        let accepted_id = mapper.session_id.as_deref().unwrap_or(cc_session_id);
+        if let Err(error) = ctx.session_store.record_delivered(&ctx.thread_id, pending) {
             tracing::warn!(
                 "[claude-code][driver] failed to record delivered turns for thread {} session {}: {}",
                 ctx.thread_id,
@@ -771,7 +909,7 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
         claim.commit();
     }
 
-    Ok(mapper.into_response())
+    mapper.into_response()
 }
 
 /// Drop the saved mapping that `--resume` just proved missing, but only if it
