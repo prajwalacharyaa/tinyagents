@@ -7,8 +7,10 @@
 //! next turn on the same conversation, with the same launch (session, model, agent, system prompt, MCP),
 //! writes its message into it: measured 0.3-1.2 s of start-up instead of 4.7 s.
 //!
-//! One process at most (the newest finished turn's), closed after `OPENHUMAN_CLAUDE_WARM_SECS` of quiet
-//! (default 600; 0 turns it off). Waiting costs no tokens: the CLI calls the model only when a message comes.
+//! One process at most (the newest finished turn's), closed after `OPENHUMAN_CLAUDE_WARM_SECS` of quiet.
+//! OFF unless that is set above 0 (the host's service file turns it on): every other host and every test that
+//! drives the CLI with a fake reading stdin to its end keeps the old one-process-per-turn shape.
+//! Waiting costs no tokens: the CLI calls the model only when a message comes.
 //! Anything that doesn't match, or a process that died, means a normal fresh start.
 
 use std::collections::hash_map::DefaultHasher;
@@ -19,8 +21,6 @@ use std::time::Duration;
 
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
-#[cfg(not(test))]
-const DEFAULT_WARM_SECS: u64 = 600;
 
 /// A parked CLI: the process, its open pipes, and the scratch dir its launch files live in.
 pub(crate) struct Warm {
@@ -49,7 +49,7 @@ pub(crate) fn idle_for() -> Option<Duration> {
         let secs = std::env::var("OPENHUMAN_CLAUDE_WARM_SECS")
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .unwrap_or(DEFAULT_WARM_SECS);
+            .unwrap_or(0);
         (secs > 0).then(|| Duration::from_secs(secs))
     }
 }
