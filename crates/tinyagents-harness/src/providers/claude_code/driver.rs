@@ -699,6 +699,8 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
             .shutdown()
             .await
             .map_err(|e| anyhow::anyhow!("close stdin: {e}"))?;
+        // shutdown() only flushes a tokio ChildStdin; the pipe closes (EOF for the CLI) when it is dropped.
+        drop(stdin);
         None
     };
 
