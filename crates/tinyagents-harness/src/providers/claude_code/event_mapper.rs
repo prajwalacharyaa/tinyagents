@@ -90,6 +90,8 @@ pub struct EventMapper {
     pub session_id: Option<String>,
     /// Set once a terminal `result` event has been handled.
     pub finished: bool,
+    /// What the CLI said about the subscription's limits during this turn.
+    pub rate_limits: Vec<Value>,
 }
 
 impl EventMapper {
@@ -177,7 +179,13 @@ impl EventMapper {
                 let _ = message;
                 Vec::new()
             }
-            ClaudeCodeEvent::RateLimit { .. } | ClaudeCodeEvent::ParseError { .. } => Vec::new(),
+            ClaudeCodeEvent::RateLimit { raw } => {
+                if let Some(info) = raw.get("rate_limit_info").filter(|info| info.is_object()) {
+                    self.rate_limits.push(info.clone());
+                }
+                Vec::new()
+            }
+            ClaudeCodeEvent::ParseError { .. } => Vec::new(),
         }
     }
 

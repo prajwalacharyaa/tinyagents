@@ -781,3 +781,25 @@ async fn next_turn_reuses_the_parked_cli_only_for_the_same_launch() {
     assert_ne!(pids[1], pids[2], "a changed system prompt needs a new CLI: {pids:?}");
 }
 
+
+#[test]
+fn the_limit_state_is_kept_per_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(dir.path().join(RATE_LIMIT_FILE)).unwrap()).unwrap()
+    };
+    keep_rate_limits(dir.path(), &[]);
+    assert!(!dir.path().join(RATE_LIMIT_FILE).exists());
+    let mut mapper = EventMapper::new();
+    for (limit, status) in [("five_hour", "allowed"), ("seven_day", "allowed_warning")] {
+        mapper.handle(ClaudeCodeEvent::RateLimit {
+            raw: serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {"status": status, "rateLimitType": limit, "resetsAt": 5}}),
+        });
+    }
+    keep_rate_limits(dir.path(), &mapper.rate_limits);
+    keep_rate_limits(dir.path(), &[serde_json::json!({"status": "rejected", "rateLimitType": "five_hour"})]);
+    assert_eq!(read()["five_hour"]["status"], "rejected");
+    assert_eq!(read()["seven_day"]["status"], "allowed_warning");
+    assert!(read()["five_hour"]["seen_at"].as_u64().unwrap() > 0);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no part file left");
+}

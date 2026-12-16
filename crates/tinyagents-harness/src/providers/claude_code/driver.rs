@@ -47,6 +47,40 @@ fn is_missing_session_error(message: &str, session_id: &str) -> bool {
     message == format!("No conversation found with session ID: {session_id}")
 }
 
+/// Where the last known state of each subscription limit is kept, for jobs that must leave room for the owner.
+const RATE_LIMIT_FILE: &str = "claude-limit.json";
+
+/// Save what the CLI said about the limits, one entry per limit (`five_hour`, `seven_day`, …) with the time it was said.
+/// A failure only warns: it never costs the turn.
+fn keep_rate_limits(workspace_dir: &std::path::Path, seen: &[serde_json::Value]) {
+    if seen.is_empty() {
+        return;
+    }
+    let path = workspace_dir.join(RATE_LIMIT_FILE);
+    let mut kept = std::fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw).ok())
+        .unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for info in seen {
+        let name = info.get("rateLimitType").and_then(|t| t.as_str()).unwrap_or("unknown").to_string();
+        let mut info = info.clone();
+        info["seen_at"] = now.into();
+        kept.insert(name, info);
+    }
+    // turns can end together: each writes its own part file, the last rename wins
+    let part = workspace_dir.join(format!("{RATE_LIMIT_FILE}.{}.part", generate_uuid_v4()));
+    let wrote = serde_json::to_vec(&kept)
+        .map_err(std::io::Error::other)
+        .and_then(|raw| std::fs::write(&part, raw))
+        .and_then(|()| std::fs::rename(&part, &path));
+    if let Err(error) = wrote {
+        tracing::warn!("[claude-code][driver] couldn't save the limit state: {error}");
+    }
+}
+
 fn parse_error_log_line(ev: &ClaudeCodeEvent) -> Option<String> {
     let ClaudeCodeEvent::ParseError { line, reason } = ev else {
         return None;
@@ -751,6 +785,8 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
         Ok::<_, anyhow::Error>(Some(status))
     })
     .await;
+
+    keep_rate_limits(&ctx.workspace_dir, &mapper.rate_limits);
 
     let status = match timed {
         Ok(inner) => inner?,
