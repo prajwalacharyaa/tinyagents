@@ -9,4 +9,5 @@
 	url = https://github.com/tinyhumansai/tinyinference.git
 [submodule "vendor/tinyliveagents"]
 	path = vendor/tinyliveagents
-	url = https://github.com/tinyhumansai/tinyliveagents.git
+	url = https://github.com/prajwalacharyaa/tinyliveagents.git
+	branch = video-frames
