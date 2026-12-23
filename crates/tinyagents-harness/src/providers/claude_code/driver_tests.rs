@@ -46,6 +46,7 @@ mod retry {
         let messages = vec![ChatMessage::user("hi")];
         run_turn(TurnContext {
             agent: None,
+            chat: HostChat::default(),
             bin_path: bin,
             workspace_dir: dir.to_path_buf(),
             project_dir: dir.join("project"),
@@ -98,11 +99,67 @@ mod retry {
     }
 }
 
+/// A test run gets only the reading tools and no host tools; a command knows its chat and company.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_test_run_can_only_read_and_a_command_knows_its_chat() {
+    use std::os::unix::fs::PermissionsExt;
+    for (test_run, want) in [(true, true), (false, false)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("args.log");
+        let bin = dir.path().join("claude");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\necho \"$MOCHI_CHAT $MOCHI_COMPANY $*\" > {}\necho '{{\"type\":\"result\",\"subtype\":\"success\"}}'\n",
+                sh_quote(&log.display().to_string())
+            ),
+        )
+        .expect("script");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let messages = [ChatMessage::user("hi")];
+        run_turn(TurnContext {
+            agent: None,
+            chat: HostChat { thread: Some("thread-1".into()), company: Some("jigubites".into()), test_run },
+            bin_path: bin,
+            workspace_dir: dir.path().join("ws"),
+            project_dir: dir.path().join("project"),
+            thread_id: "t-test-run".into(),
+            persist_session: true,
+            model: "sonnet".into(),
+            append_system_prompt: None,
+            messages: &messages,
+            session_store: Arc::new(SessionStore::open(&dir.path().join("ws"))),
+            stream: None,
+            anthropic_api_key: None,
+            mcp_provider: None,
+        })
+        .await
+        .expect("turn");
+        let args = std::fs::read_to_string(&log).expect("log");
+        assert!(args.starts_with("thread-1 jigubites "), "{args}");
+        assert_eq!(args.contains("--tools Read,Glob,Grep,WebSearch,WebFetch --strict-mcp-config"), want, "{args}");
+    }
+}
+
+#[test]
+fn a_companys_chat_says_so_on_every_call_to_the_hosts_tools() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let addr: std::net::SocketAddr = "127.0.0.1:54321".parse().unwrap();
+    let read = |path: PathBuf| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read config")).expect("valid json")
+    };
+    let v = read(write_mcp_http_config(dir.path(), addr, "tok", Some("jigubites")).expect("write config"));
+    assert_eq!(v["mcpServers"]["openhuman"]["headers"][HEADER_COMPANY], "jigubites");
+    let v = read(write_mcp_http_config(dir.path(), addr, "tok", None).expect("write config"));
+    assert!(v["mcpServers"]["openhuman"]["headers"].get(HEADER_COMPANY).is_none());
+}
+
 #[test]
 fn write_mcp_http_config_emits_http_url_with_bearer_header() {
     let dir = tempfile::tempdir().expect("tempdir");
     let addr: std::net::SocketAddr = "127.0.0.1:54321".parse().unwrap();
-    let path = write_mcp_http_config(dir.path(), addr, "tok-abc123").expect("write config");
+    let path = write_mcp_http_config(dir.path(), addr, "tok-abc123", None).expect("write config");
     let raw = std::fs::read_to_string(&path).expect("read config");
     let v: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
     let server = &v["mcpServers"]["openhuman"];
@@ -458,6 +515,7 @@ async fn run_fake_claude(script_body: &str, api_key: Option<&str>) -> anyhow::Re
     let messages = [ChatMessage::user("hello")];
     run_turn(TurnContext {
         agent: None,
+        chat: HostChat::default(),
         bin_path: bin,
         workspace_dir: dir.path().join("ws"),
         project_dir: dir.path().join("project"),
@@ -630,6 +688,7 @@ mod structured_exit {
         let messages = vec![ChatMessage::user("hi")];
         run_turn(TurnContext {
             agent: None,
+            chat: HostChat::default(),
             bin_path: bin,
             workspace_dir: dir.path().to_path_buf(),
             project_dir: dir.path().join("project"),
@@ -701,6 +760,7 @@ async fn shared_session_receives_a_pending_user_turn_once() {
     for _ in 0..3 {
         run_turn(TurnContext {
             agent: None,
+            chat: HostChat::default(),
             bin_path: bin.clone(),
             workspace_dir: dir.path().join("ws"),
             project_dir: dir.path().join("project"),
@@ -757,6 +817,7 @@ async fn next_turn_reuses_the_parked_cli_only_for_the_same_launch() {
         let messages = [ChatMessage::user(format!("turn {i}"))];
         run_turn(TurnContext {
             agent: None,
+            chat: HostChat::default(),
             bin_path: bin.clone(),
             workspace_dir: dir.path().join("ws"),
             project_dir: dir.path().join("project"),

@@ -194,6 +194,23 @@ fn utf8_safe_prefix_at_byte_boundary(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
+/// What the host says about the chat a turn belongs to (`metadata.mochi_*`). Never from the model.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostChat {
+    /// The chat's id: the child's `MOCHI_CHAT`, so a command it starts knows which chat it works for.
+    pub thread: Option<String>,
+    /// The company the chat is about: `MOCHI_COMPANY`, and the header on every call to the host's tools.
+    pub company: Option<String>,
+    /// A test run: the CLI can read and search, and nothing else.
+    pub test_run: bool,
+}
+
+/// The header that tells the host's MCP server which company a tool call works for.
+pub const HEADER_COMPANY: &str = "X-Mochi-Company";
+
+/// All a test run may use. An allow-list: a tool a later CLI adds is not in it.
+const TEST_RUN_TOOLS: &str = "Read,Glob,Grep,WebSearch,WebFetch";
+
 /// Authenticated loopback MCP endpoint exposed to the Claude subprocess.
 #[derive(Clone, Debug)]
 pub struct McpEndpoint {
@@ -343,6 +360,8 @@ pub(crate) struct TurnContext<'a> {
     pub model: String,
     /// Run the session as this Claude Code agent (`--agent <name>`): its own prompt, tools, skills and hooks.
     pub agent: Option<String>,
+    /// Which chat this is, for the host's own commands and tools (see [`HostChat`]).
+    pub chat: HostChat,
     /// Combined system prompt (all `system` messages joined), written to a
     /// scratch file and passed via `--append-system-prompt-file`.
     pub append_system_prompt: Option<String>,
@@ -370,12 +389,13 @@ fn write_mcp_http_config(
     dir: &std::path::Path,
     addr: std::net::SocketAddr,
     token: &str,
+    company: Option<&str>,
 ) -> std::io::Result<PathBuf> {
     let path = dir.join("openhuman-mcp-config.json");
     // The loopback MCP server is authenticated — carry the per-process bearer
     // token so only this `claude` launch (not other local processes) can reach
     // OpenHuman's tools/memory.
-    let cfg = json!({
+    let mut cfg = json!({
         "mcpServers": {
             "openhuman": {
                 "type": "http",
@@ -386,6 +406,9 @@ fn write_mcp_http_config(
             }
         }
     });
+    if let Some(company) = company {
+        cfg["mcpServers"]["openhuman"]["headers"][HEADER_COMPANY] = company.into();
+    }
     std::fs::write(
         &path,
         serde_json::to_string_pretty(&cfg).unwrap_or_default(),
@@ -486,11 +509,12 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
     // the memory bridge survives CC's `.openhuman` jail deny.
     let mut mcp_config_path: Option<PathBuf> = None;
     let mut mcp_key: Option<(std::net::SocketAddr, String)> = None;
-    if let Some(provider) = ctx.mcp_provider.as_ref() {
+    // a test run gets none of the host's tools: some of them write
+    if let Some(provider) = ctx.mcp_provider.as_ref().filter(|_| !ctx.chat.test_run) {
         match provider.endpoint().await {
             Ok(endpoint) => {
                 mcp_key = Some((endpoint.addr, endpoint.token.clone()));
-                match write_mcp_http_config(scratch.path(), endpoint.addr, &endpoint.token) {
+                match write_mcp_http_config(scratch.path(), endpoint.addr, &endpoint.token, ctx.chat.company.as_deref()) {
                     Ok(p) => {
                         tracing::debug!(
                             "[claude-code][driver] wrote http mcp-config path={} url=http://{}/ (authenticated)",
@@ -568,7 +592,11 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
     // Tool surface follows the permission posture: full access → no
     // `--disallowedTools` (CC keeps its entire toolset incl. Bash/network);
     // default `acceptEdits` → withhold the dangerous builtins (edits only).
-    if !full_access {
+    if ctx.chat.test_run {
+        args.push("--tools".into());
+        args.push(TEST_RUN_TOOLS.into());
+        args.push("--strict-mcp-config".into());
+    } else if !full_access {
         args.push("--disallowedTools".into());
         args.push(DISALLOWED_CC_BUILTINS.join(","));
     }
@@ -625,6 +653,12 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
 
     // A warm CLI (see `warm`) for this exact launch takes the message without starting up again.
     let warm_idle = if ctx.persist_session { warm::idle_for() } else { None };
+    // a parked CLI keeps the company it was started for: a chat moved to another one starts a new CLI
+    let posture = format!(
+        "{permission_mode}|{}|{}",
+        ctx.chat.company.as_deref().unwrap_or_default(),
+        ctx.chat.test_run
+    );
     let key_for = |session_id: &str| {
         warm::launch_key(
             &ctx.bin_path,
@@ -634,7 +668,7 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
             &ctx.model,
             ctx.agent.as_deref(),
             ctx.append_system_prompt.as_deref(),
-            permission_mode,
+            &posture,
             mcp_key.as_ref().map(|(addr, token)| (addr, token.as_str())),
         )
     };
@@ -708,6 +742,12 @@ pub(crate) async fn run_turn(ctx: TurnContext<'_>) -> anyhow::Result<ChatRespons
     // A Finder/Dock launch inherits a stripped launchd PATH; make sure the CLI
     // and anything it invokes resolve by prepending the user's bin dirs.
     cmd.env("PATH", child_path_with_user_bins(&ctx.bin_path));
+    for (name, value) in [("MOCHI_CHAT", &ctx.chat.thread), ("MOCHI_COMPANY", &ctx.chat.company)] {
+        match value {
+            Some(value) => cmd.env(name, value),
+            None => cmd.env_remove(name),
+        };
+    }
 
     let mut child = cmd
         .spawn()

@@ -225,6 +225,7 @@ impl ClaudeCodeProvider {
         thread_id: String,
         persist_session: bool,
         agent: Option<String>,
+        chat: driver::HostChat,
     ) -> anyhow::Result<ChatResponse> {
         // Acquire the per-thread mutex *before* the global concurrency
         // semaphore (M-14). Reversed, N callers on one busy thread each hold
@@ -266,6 +267,7 @@ impl ClaudeCodeProvider {
             anthropic_api_key: self.anthropic_api_key.clone(),
             mcp_provider: self.mcp_provider.clone(),
             agent,
+            chat,
         })
         .await;
         drop(_thread_guard);
@@ -316,6 +318,27 @@ fn agent_from_request(request: &ModelRequest) -> Option<String> {
                 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
         })
         .map(str::to_string)
+}
+
+/// The chat as the host describes it (`metadata.mochi_chat`, `mochi_company`, `mochi_test_run`).
+fn chat_from_request(request: &ModelRequest) -> driver::HostChat {
+    let plain = |key: &str| {
+        request
+            .metadata
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 120
+                    && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | ':'))
+            })
+            .map(str::to_string)
+    };
+    driver::HostChat {
+        thread: plain("mochi_chat"),
+        company: plain("mochi_company"),
+        test_run: request.metadata.get("mochi_test_run").and_then(serde_json::Value::as_bool) == Some(true),
+    }
 }
 
 /// Resolve the caller's logical conversation id. A content hash is not a
@@ -589,6 +612,7 @@ impl ChatModel<()> for ClaudeCodeProvider {
             thread_id,
             persist_session,
             agent_from_request(&request),
+            chat_from_request(&request),
         )
         .await
         .map(|response| model_response_with_tools(response, &request.tools))
@@ -604,6 +628,7 @@ impl ChatModel<()> for ClaudeCodeProvider {
         let persist_session = request_has_session_identity(&request);
         let model_override = request.model.clone();
         let agent = agent_from_request(&request);
+        let chat = chat_from_request(&request);
         let tools = request.tools.clone();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = AbortOnDrop(tokio::spawn(async move {
@@ -622,6 +647,7 @@ impl ChatModel<()> for ClaudeCodeProvider {
                 thread_id,
                 persist_session,
                 agent,
+                chat,
             );
             tokio::pin!(call);
             let response = loop {
