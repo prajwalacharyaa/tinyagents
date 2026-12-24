@@ -117,12 +117,40 @@ fn which_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Probe the `claude` CLI and return its status.
+/// The last good answer, and the very file (real path, size, time changed) it was for.
+type Known = (PathBuf, u64, std::time::SystemTime, CliStatus);
+static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+
+/// Probe the `claude` CLI and return its status. A working one is asked once: starting it cost 0.02 to 0.16 s, up to nine times a
+/// question (24 Dec 2026). An update is another file, so it is asked again; anything but "fine" is never kept.
 pub fn probe() -> CliStatus {
     let Some(path) = resolve_binary() else {
         tracing::debug!("[claude-code][version] no `claude` binary on PATH");
         return CliStatus::NotInstalled;
     };
+    known_or_ask(path)
+}
+
+fn known_or_ask(path: PathBuf) -> CliStatus {
+    let file = path
+        .canonicalize()
+        .ok()
+        .and_then(|real| real.metadata().ok().and_then(|m| Some((real, m.len(), m.modified().ok()?))));
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let (Some((real, len, at)), Some((k_real, k_len, k_at, status))) = (&file, known.as_ref()) {
+        if (real, len, at) == (k_real, k_len, k_at) {
+            return status.clone();
+        }
+    }
+    let status = ask(path);
+    *known = match (&status, file) {
+        (CliStatus::Ok { .. }, Some((real, len, at))) => Some((real, len, at, status.clone())),
+        _ => None,
+    };
+    status
+}
+
+fn ask(path: PathBuf) -> CliStatus {
     let path_str = path.display().to_string();
 
     let output = match Command::new(&path)
