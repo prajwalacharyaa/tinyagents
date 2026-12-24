@@ -2,7 +2,9 @@
 //! root transcripts and summing its token / cost usage.
 
 use super::paths::raw_session_dir;
-use super::reader::{read_last_assistant_usage, read_transcript, read_transcript_meta_only};
+use super::reader::{
+    read_last_assistant_usage, read_transcript, read_transcript_header, read_transcript_meta_only,
+};
 use super::types::{SubagentArchetypeUsage, ThreadUsageSummary};
 use std::collections::BTreeMap;
 use std::fs;
@@ -145,6 +147,11 @@ fn root_transcripts_for_thread_in_dir(raw_dir: &Path, thread_id: &str) -> (Vec<P
                 .and_then(|s| s.to_str())
                 .is_some_and(|stem| !stem.contains("__"));
         if !is_candidate {
+            continue;
+        }
+        // Another thread's file is told by its header. Reading all of every saved chat here (60 MB in 276 files on 24 Dec 2026)
+        // held up the first answer of each new chat by 2 to 5 seconds.
+        if read_transcript_header(&path).is_some_and(|meta| meta.thread_id.as_deref() != Some(thread_id)) {
             continue;
         }
         match read_transcript(&path) {

@@ -857,3 +857,20 @@ fn drop_never_removes_a_lock_another_owner_now_holds() {
         "the still-legitimate second owner's Drop must remove its own lock"
     );
 }
+
+/// The header alone says whose a file is: another thread's file isn't read further, a file without a header still counts as unreadable.
+#[test]
+fn another_threads_file_is_told_by_its_header() {
+    let dir = tempdir().unwrap();
+    write_legacy(dir.path(), "1_orchestrator", "2026-09-22T07:30:47Z", "mine", "thread-a");
+    write_legacy(dir.path(), "2_orchestrator", "2026-09-22T08:30:47Z", "other", "thread-b");
+    let find = |thread: &str| {
+        crate::transcript::thread_lookup::find_root_transcripts_for_thread_reporting_unreadable(dir.path(), thread)
+    };
+    let (found, unreadable) = find("thread-a");
+    assert_eq!((found.len(), unreadable), (1, false));
+    assert!(found[0].to_string_lossy().contains("1_orchestrator"));
+    assert_eq!(find("thread-c"), (Vec::new(), false));
+    std::fs::write(found[0].with_file_name("3_orchestrator.jsonl"), "not a header\n").unwrap();
+    assert_eq!(find("thread-c"), (Vec::new(), true));
+}

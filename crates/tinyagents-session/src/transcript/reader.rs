@@ -276,6 +276,15 @@ pub fn read_transcript_display(path: &Path) -> Result<DisplaySessionTranscript> 
     Ok(DisplaySessionTranscript { meta, records })
 }
 
+/// The `_meta` header (line 1) of a transcript, without reading the rest: whose it is never changes after that line. `None` when
+/// the file can't be opened or doesn't begin with one.
+pub(super) fn read_transcript_header(path: &Path) -> Option<TranscriptMeta> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    std::io::BufReader::new(fs::File::open(path).ok()?).read_line(&mut line).ok()?;
+    serde_json::from_str::<MetaLine>(line.trim()).ok().map(|ml| meta_from_payload(ml.meta))
+}
+
 /// Parse the authoritative `_meta` of a root transcript JSONL.
 ///
 /// Append-only files carry the immutable header on line 1 plus a refreshed
